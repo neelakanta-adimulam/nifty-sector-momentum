@@ -1,0 +1,135 @@
+"""Generate the SIMULATED sample data in data/sample/.
+
+Nothing here is real market history. The numbers come from a seeded random
+model so the repo works out of the box and the tests have something to chew
+on. To study the real thing, run scripts/fetch_data.py on your own machine.
+
+Model (daily, business days, 2010-2024):
+
+* One market factor with two volatility regimes (calm about 14% a year,
+  stressed about 30%) that switch slowly, and fat-tailed shocks
+  (Student-t, 5 degrees of freedom, scaled to unit variance).
+* Each sector = beta x market + its own drift + its own noise.
+* The sector drift switches between "cold", "neutral" and "hot" states
+  (-7%, 0%, +7% a year relative to the market). A state is re-drawn about
+  once a month and lasts around ten months on average. That persistence is
+  what gives momentum something to find. It is deliberately mild: noise is
+  two to four times larger than the drift gap.
+* NIFTY MEDIA starts in 2011 to mimic indices with shorter histories, and a
+  handful of single-day gaps are punched in to exercise forward-filling.
+
+Usage:  python scripts/make_sample_data.py
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+# The first seed (counting up from 1) whose simulated NIFTY 50 compounds at
+# roughly 9-13% a year, close to the real index's long-run pace. Only the
+# market path was looked at when choosing it, never the strategy results.
+SEED = 1
+START, END = "2010-01-01", "2024-12-31"
+OUT = Path(__file__).resolve().parents[1] / "data" / "sample" / "sector_prices.csv"
+
+#            name               beta  idio vol  start level
+SECTORS = [
+    ("NIFTY IT",          0.80, 0.17, 6000.0),
+    ("NIFTY BANK",        1.15, 0.12, 9000.0),
+    ("NIFTY FMCG",        0.60, 0.13, 7500.0),
+    ("NIFTY PHARMA",      0.65, 0.17, 4500.0),
+    ("NIFTY AUTO",        1.00, 0.15, 3200.0),
+    ("NIFTY METAL",       1.30, 0.22, 3800.0),
+    ("NIFTY ENERGY",      1.00, 0.16, 8000.0),
+    ("NIFTY REALTY",      1.50, 0.28, 450.0),
+    ("NIFTY MEDIA",       1.10, 0.25, 1600.0),
+    ("NIFTY PSU BANK",    1.40, 0.24, 3500.0),
+]
+MARKET = ("NIFTY 50", 5200.0)
+
+DAYS = 252
+MARKET_DRIFT = 0.11            # annual arithmetic drift of the market factor
+VOL_STATES = (0.14, 0.30)      # calm, stressed
+VOL_STAY = (0.995, 0.97)       # daily probability of staying in each vol state
+ALPHA_STATES = (-0.07, 0.0, 0.07)
+ALPHA_STAY = 0.90              # monthly probability of keeping the drift state
+LATE_START = {"NIFTY MEDIA": "2011-03-01"}
+N_GAPS = 25
+
+
+def _t_shocks(rng: np.random.Generator, size: tuple[int, ...], dof: int = 5) -> np.ndarray:
+    """Student-t draws rescaled to unit variance."""
+    return rng.standard_t(dof, size=size) / np.sqrt(dof / (dof - 2))
+
+
+def simulate(seed: int = SEED) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range(START, END)
+    n = len(dates)
+    dt = 1.0 / DAYS
+
+    # Market volatility regime, daily Markov chain.
+    vol_state = np.zeros(n, dtype=int)
+    for t in range(1, n):
+        stay = VOL_STAY[vol_state[t - 1]]
+        vol_state[t] = vol_state[t - 1] if rng.random() < stay else 1 - vol_state[t - 1]
+    sigma_m = np.array(VOL_STATES)[vol_state]
+    mkt = (MARKET_DRIFT - 0.5 * sigma_m**2) * dt + sigma_m * np.sqrt(dt) * _t_shocks(rng, (n,))
+
+    # Sector drift regimes, re-drawn at each month start.
+    month_id = dates.year * 12 + dates.month
+    months = np.unique(month_id)
+    k = len(SECTORS)
+    state = np.zeros((len(months), k), dtype=int)
+    state[0] = rng.integers(0, 3, size=k)
+    for i in range(1, len(months)):
+        keep = rng.random(k) < ALPHA_STAY
+        fresh = (state[i - 1] + rng.integers(1, 3, size=k)) % 3  # one of the other two
+        state[i] = np.where(keep, state[i - 1], fresh)
+    alpha_m = np.array(ALPHA_STATES)[state]
+    alpha_d = alpha_m[np.searchsorted(months, month_id)]
+
+    betas = np.array([s[1] for s in SECTORS])
+    idio = np.array([s[2] for s in SECTORS])
+    noise = idio * np.sqrt(dt) * _t_shocks(rng, (n, k))
+    log_ret = betas * mkt[:, None] + alpha_d * dt - 0.5 * idio**2 * dt + noise
+
+    levels = np.array([s[3] for s in SECTORS])
+    prices = levels * np.exp(np.cumsum(log_ret, axis=0))
+    market = MARKET[1] * np.exp(np.cumsum(mkt))
+
+    df = pd.DataFrame(prices, index=dates, columns=[s[0] for s in SECTORS])
+    df[MARKET[0]] = market
+
+    for name, first in LATE_START.items():
+        df.loc[df.index < pd.Timestamp(first), name] = np.nan
+
+    # A few isolated missing days (think data-vendor hiccups).
+    cols = [s[0] for s in SECTORS]
+    for _ in range(N_GAPS):
+        row = rng.integers(400, n - 1)
+        col = cols[rng.integers(0, k)]
+        df.iloc[row, df.columns.get_loc(col)] = np.nan
+
+    df.index.name = "date"
+    return df.round(2)
+
+
+def main() -> None:
+    df = simulate()
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        "# SIMULATED DATA - not real NSE index history. "
+        "Generated by scripts/make_sample_data.py (seed {seed}).\n".format(seed=SEED)
+    )
+    with OUT.open("w", newline="") as fh:
+        fh.write(header)
+        df.to_csv(fh, date_format="%Y-%m-%d")
+    print(f"wrote {OUT} ({len(df)} rows, {df.shape[1]} columns, {OUT.stat().st_size / 1e6:.2f} MB)")
+
+
+if __name__ == "__main__":
+    main()
